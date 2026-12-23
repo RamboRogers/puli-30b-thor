@@ -47,11 +47,11 @@ def _rotate(x, cos, sin):
 
 
 class Draft:
-    """Stateful greedy proposal generator for the pinned Glimmer checkpoint."""
+    """Stateful greedy proposal generator for the pinned Glimmer DFlash 2 checkpoint (up to 128K)."""
 
     taps = (1, 13, 25, 37, 49)
 
-    def __init__(self, model, head, path="/draft", fp4=False):
+    def __init__(self, model, head, path="/draft", fp4=False, max_pos=131072):
         cfg = json.loads((Path(path) / "config.json").read_text())
         self.spec = cfg["dflash_config"]
         if tuple(self.spec["target_layer_ids"]) != self.taps or cfg["is_causal"]:
@@ -59,6 +59,9 @@ class Draft:
         self.embedding = model.embed_tokens.d
         self.head = head
         self.fp4 = fp4
+        self.window = cfg.get("sliding_window", 2048)
+        self.max_pos = min(max_pos, cfg.get("max_position_embeddings", 131072))
+        self.buf_cap = self.window + 2048  # 4096 slots -> 84 MB total across all 5 layers!
         self._ops = None
         if fp4:
             import vllm._custom_ops as ops
@@ -90,7 +93,7 @@ class Draft:
                     self.weights[name] = t
         theta = cfg["rope_parameters"]["rope_theta"]
         freq = theta ** (-torch.arange(64, device="cuda").float() / 64)
-        angles = torch.outer(torch.arange(2048, device="cuda").float(), freq).repeat(
+        angles = torch.outer(torch.arange(self.max_pos, device="cuda").float(), freq).repeat(
             1, 2
         )
         self.cos, self.sin = angles.cos().bfloat16(), angles.sin().bfloat16()
@@ -98,7 +101,18 @@ class Draft:
 
     def reset(self):
         self.pos = 0
+        self.buf_pos = 0
         self.cache = [None] * 5
+
+    def _compact_cache(self):
+        keep = self.window - 1
+        if self.buf_pos <= keep:
+            return
+        src = self.buf_pos - keep
+        for i in range(5):
+            if self.cache[i] is not None:
+                self.cache[i][:, :, :, :keep].copy_(self.cache[i][:, :, :, src : self.buf_pos].clone())
+        self.buf_pos = keep
 
     def _linear(self, x, name):
         key = name + ".weight"
@@ -123,10 +137,12 @@ class Draft:
         return _conv(x, kernel[:, :, 0], base[0]), kernel[:, :, 1], base[1]
 
     def _attention(self, x, ctx, i, prefix):
-        # Only committed target features persist. All proposed tokens attend
-        # bidirectionally inside their block and never enter the draft cache.
+        # Only committed target features persist (bounded to sliding_window). All proposed tokens
+        # attend bidirectionally inside their block and never enter the committed draft cache.
         batch, length, _ = x.shape
-        end = self.pos + ctx.size(1)
+        ctx_len = ctx.size(1)
+        end = self.pos + ctx_len
+        b_end = self.buf_pos + ctx_len
         cos = self.cos[self.pos : end + length]
         sin = self.sin[self.pos : end + length]
         q = self._linear(x, prefix + ".q_proj").view(batch, length, 32, 128)
@@ -142,12 +158,17 @@ class Draft:
             .transpose(1, 2)
         )
         if self.cache[i] is None:
-            self.cache[i] = x.new_empty(2, batch, 8, 2048, 128)
+            self.cache[i] = x.new_empty(2, batch, 8, self.buf_cap, 128)
         keys, vals = self.cache[i]
-        keys[:, :, self.pos : end + length].copy_(k)
-        vals[:, :, self.pos : end + length].copy_(v)
+        keys[:, :, self.buf_pos : b_end + length].copy_(k)
+        vals[:, :, self.buf_pos : b_end + length].copy_(v)
+        # Attend over at most sliding_window committed tokens + current proposal block.
+        win_start = max(0, b_end - (self.window - 1))
         y = F.scaled_dot_product_attention(
-            q, keys[:, :, : end + length], vals[:, :, : end + length], enable_gqa=True
+            q,
+            keys[:, :, win_start : b_end + length],
+            vals[:, :, win_start : b_end + length],
+            enable_gqa=True,
         )
         return self._linear(
             y.transpose(1, 2).reshape(batch, length, -1), prefix + ".o_proj"
@@ -173,11 +194,18 @@ class Draft:
         return torch.cat(path, 1)
 
     @torch.inference_mode()
-    def propose(self, last, hidden, guesses=7):
+    def propose(self, last, hidden, guesses=7, hidden_start=None):
         """Consume new accepted tap states and predict tokens after the anchor."""
-        end = self.pos + hidden.size(1)
-        if not 1 <= guesses < self.spec["block_size"] or end + guesses + 1 > 2048:
-            raise ValueError("Invalid proposal length or draft cache overflow")
+        if hidden_start is not None and hidden_start != self.pos:
+            # First step after a >2K chunked prefill: align draft RoPE to trailing tap window.
+            self.pos = hidden_start
+            self.buf_pos = 0
+        ctx_len = hidden.size(1)
+        end = self.pos + ctx_len
+        if not 1 <= guesses < self.spec["block_size"] or end + guesses + 1 > self.max_pos:
+            raise ValueError("Invalid proposal length or draft context overflow")
+        if self.buf_pos + ctx_len + guesses + 1 > self.buf_cap:
+            self._compact_cache()
         last = last.reshape(-1, 1)
         masked = last.new_full((last.size(0), guesses), self.spec["mask_token_id"])
         ids = torch.cat((last, masked), dim=1)
@@ -203,4 +231,5 @@ class Draft:
             )
             x = x + _conv(self._linear(h, p + "mlp.down_proj"), dyn, base)
         self.pos = end
+        self.buf_pos += ctx_len
         return self._select(self._norm(x[:, 1:], "norm"), last)

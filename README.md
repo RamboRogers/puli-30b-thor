@@ -2,15 +2,15 @@
 
 **[Matthew Rogers](https://github.com/RamboRogers) · [@matthewrogers on X](https://x.com/matthewrogers)**
 
-Run [LoyalAI’s ternary Puli 30B](https://huggingface.co/LoyalAI/Loyal-Puli-30B/tree/4050012f91e3fb088446b4938b4fbb3553564bc0) locally on Jetson Thor. The CUDA kernels read packed 2-bit weights and unpack them inside GPU registers for Blackwell BF16 Tensor Cores. A small NVFP4 draft model proposes several tokens at once. Puli checks them in one pass and keeps the matching prefix.
+Run [LoyalAI’s Puli 30B](https://huggingface.co/LoyalAI/Loyal-Puli-30B/tree/4050012f91e3fb088446b4938b4fbb3553564bc0) locally on Jetson AGX Thor. The updated runner processes **1,937.4 input tokens/s at 1,024 tokens**, up from 683.2 on the same prompt length. It supports **131,072 tokens** of combined input and output.
 
-![Jetson Thor benchmark by Matthew Rogers](benchmarks/thor.png)
+![Puli on Thor. Prefill peaks at 1,937 tokens per second and reaches 1,204.5 at 131,071 inputs.](benchmarks/thor.png)
 
-**Prompt choice matters.** In the original sweep, the predictable prime list reached **108.32 decode tok/s** with 15 guesses. On a technical explanation with seven guesses, the same engine produced **49.02 decode tok/s**. Those runs differed in prompt, output length and draft width. See the acceptance counts below.
+At the longest input, the first prediction took 108.8 seconds and peak allocated GPU memory reached 13.06 GB. On a separate 64-token prime-list prompt, DFlash 2 delivered **108.78 decode tok/s** and **78.60 output tok/s including prefill**. Speculative speed depends on how often Puli accepts the draft.
 
-## Run it
+## Quick start
 
-Tested on Jetson Thor (SM110a), L4T R39.2.2, Docker with the NVIDIA runtime and at least 20 GiB of available unified memory. The ARM64 image supplies CUDA 13.2, PyTorch 2.14.0, Triton 3.8 and Transformers 5.24.1. The scripts compile kernels at startup and run directly in Python without starting a server.
+Tested on Jetson AGX Thor (SM110a), L4T R39.2.2, Docker with the NVIDIA runtime and at least 20 GiB of available unified memory. The pinned ARM64 image supplies CUDA 13.2, PyTorch 2.14.0, Triton 3.8 and Transformers 5.24.1.
 
 ```bash
 git clone https://github.com/RamboRogers/puli-30b-thor.git
@@ -22,107 +22,86 @@ bash fetch-draft.sh
 bash run.sh --draft --draft-fp4 --guesses 7 --tokens 128 \
   --prompt 'Explain how Blackwell Tensor Cores accelerate low-bit matrix multiplication in large language models, covering memory bandwidth, register decoding, and speculative verification.'
 
-# Compare native greedy and speculative decoding on the prime list
-bash run.sh --draft --draft-fp4 --guesses 15 --tokens 64 --repeat 3
-
-# Measure prefill at fixed input lengths
-bash run.sh --draft --draft-fp4 --prefill 64 256 512 1024 2047 --repeat 3
-
-# Sweep draft widths or measure aggregate throughput without a drafter
-bash run.sh --draft --draft-fp4 --sweep --tokens 64
-bash run.sh --native-batch --batches 4 8 16 --tokens 16 --repeat 1
 ```
 
-For target-only inference skip the draft download and use `bash run.sh --native --tokens 64`. Keep prompt and output within 2,048 tokens combined.
+For target-only inference, skip the draft download and run `bash run.sh --native --tokens 64`. The fetch scripts download weights and upstream Python code into `~/thor-hf-cache`. Review the upstream terms and code before use. The scripts verify pinned hashes and mount code and checkpoints read-only. Offline runs disable container networking.
 
-The fetch scripts download model files and upstream Python code to `~/thor-hf-cache`. Review the upstream code and model terms before use. The launcher checks the target manifest (including a separate pinned hash for the updated README) and the draft config and weights. Inference uses read-only mounts and disabled networking. Use `docker stop puli-bench` to stop a run.
+## Local chat API
 
-Tested image tag `vllm/vllm-openai:qwen4-arm64-cu132` • digest `sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67`.
+After fetching both checkpoints, run `bash run.sh serve`. Docker publishes the OpenAI-compatible endpoint on loopback only. It accepts text and function calls, processes one generation at a time, and buffers the answer before sending the content in streaming mode. Run this in another terminal once startup completes.
 
-## How prefill scales with prompt length
+```bash
+curl http://127.0.0.1:8011/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"puli-30b","messages":[{"role":"user","content":"What is a ternary weight?"}],"max_tokens":512}'
+```
 
-A separate single-stream run repeated and truncated the tokenized prime prompt to each exact length. DFlash 2 was loaded with NVFP4 and target hidden-state capture enabled. Each trial built a fresh KV cache and stopped at the first prediction. The longest input leaves one slot in the 2,048-token window. Each row shows the median of three trials after one warmup. [Raw measurements](benchmarks/prefill.jsonl)
+Stop the server with `docker stop puli-chat` before running benchmarks to free its memory.
 
-| Input tokens | Effective prefill tok/s | First token (ms) |
-|---:|---:|---:|
-| 64 | 81.10 | 789.14 |
-| 256 | 300.60 | 851.64 |
-| 512 | 523.15 | 978.68 |
-| 1,024 | 683.18 | 1,498.87 |
-| 2,047 | 953.28 | 2,147.32 |
+## Reproduce the benchmarks
 
-## Single-stream rerun • December 23, 2026
+```bash
+bash run.sh --draft --draft-fp4 --prefill-prec fp4 \
+  --prefill 64 256 512 1024 2048 4096 8192 16384 32768 65536 131071
+bash run.sh --draft --draft-fp4 --guesses 7 --prefill-prec fp4 \
+  --context-sweep 4096 16384 65536 131072 --tokens 128
+bash run.sh --draft --draft-fp4 --sweep --tokens 64
+```
 
-“List the first 50 prime numbers.” With low reasoning and the chat template, that gives 64 input tokens. Each mode generated 64 tokens per run after one warmup. The table reports medians of three runs per mode. [Timed samples](benchmarks/prime.jsonl)
+## Prefill scaling · December 23, 2026
 
-| Mode | Prefill tok/s | First token (ms) | Decode tok/s | End-to-end output tok/s |
-|---|---:|---:|---:|---:|
-| Native greedy | 82.79 | 773.05 | 19.03 | 15.67 |
-| DFlash 2 · NVFP4 · 15 guesses | 81.18 | 788.42 | 107.19 | 46.51 |
+The runner repeats and trims the tokenized prime prompt to each input length. Effective prefill divides input tokens by the time through the first prediction, including cache setup and excluding loading and tokenization. Each length starts with a warmup. The final row leaves room for one prediction. The previous runner stopped at 2,047 input tokens.
 
-The draft model stayed loaded in both modes. PyTorch reported 11.24 GB peak allocated across the run. All 64 output tokens matched greedy in each trial. The expanded BF16 check covers the first eight.
+[Chart data](benchmarks/prefill.csv) · [Previous results and raw samples](benchmarks/baseline.md)
 
-**Effective prefill** divides input tokens by elapsed time through the first prediction, including cache setup and the output head. CUDA synchronization brackets the measurement. Model loading, repacking and tokenization are excluded. Decode counts the remaining 63 tokens. End-to-end output counts all 64 including first-token time. Speculation speeds up decoding after prefill, so the 5.63× decode gain translates to 2.97× overall on this prompt.
-
-## SM110a Tensor Core kernels and speculative decoding
-
-Use `--native` for a single greedy stream, `--draft` (optionally with `--draft-fp4`) for one speculative stream, or `--native-batch` for independent equal-length rows. The original Triton runner remains available without these flags. All modes use the same 2,048-token window.
-
-### Architecture (Blackwell `sm_110a`)
-
-- **Fused 2-bit ternary register decode + BF16 Tensor Core MMA (`native.cu`, `repack.c`)**: Weights stay 2-bit packed in DRAM (`Q_mma` 16×128 warp tiles, coalesced 128-bit `ld.global.cs.v4.u32` loads + coalesced 64-byte `Meta` tiles). Each lane decodes 2-bit trits directly to BF16 (`{-1, 0, +1}`) in registers using a 9-instruction `LOP3` + `fma.rn.bf16x2` / `sub.rn.bf16x2` sequence and executes `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`. Per-16 gains and per-128 log-scales remain in FP32 with zero activation quantization. On Thor's 20 SMs (~250 GB/s DRAM ceiling), this achieves **~220 GB/s** (`0.168–0.171 ms` for `19968×6656` across `B=1..8`, **1.77× faster** than materialized CUTLASS NVFP4 at `0.299 ms` and **half the weight RAM**).
-- **Why fused 2-bit -> BF16 MMA beats materialized NVFP4 for ternary weights**: Materializing ternary weights as NVFP4 (`e2m1` + `ue4m3` per-16 scales) doubles weight bandwidth (`4.5` vs `2.25` bits/weight, `74.8 MB` vs `37.4 MB` per MLP projection), adds ~7 GB RAM, quantizes BF16 activations to 4-bit, and loses scale precision in `ue4m3` (3 mantissa bits). Keeping 2-bit weights in DRAM and decoding on the fly into BF16 Tensor Cores preserves exact greedy parity while cutting DRAM traffic in half.
-- **Native 4-bit Tensor Core MMA (`lm_head`, `k_proj`, `v_proj`)**: Repacks 4-bit unsigned weights into 16×64 MMA tiles and decodes `(nibble - 7.5)` losslessly to BF16 (`(64 + v) - 71.5`) via `LOP3` + `sub.rn.bf16x2`. On `lm_head` (`202048×6656`, 714 MB), this hits **243 GB/s (`2.93 ms` for `B=1..4`)**, eliminating the previous 37 ms (`B=3` draft) and 16 ms (`B=4` verify) Triton fallbacks.
-- **Fused `(x * d)` + 512-point Walsh-Hadamard Transform -> `X_pack`**: Replaces 417 per-step FP32 `512×512` Hadamard matmuls with a single warp-shuffle WHT kernel (`~10 us` per call) that writes activations directly into coalesced MMA `B`-operand layout (`X_pack`).
-- **Pre-fused protected INT8 `v_proj` + fused `F.rms_norm`**: The 18 protected `256×6656` INT8 `v_proj` layers (~61 MB total) are pre-fused with WHT-512 and `d` into BF16 at load time (`~6 us` cuBLAS), and Python-looped `MuseGlimmerRMSNorm` layers use fused `F.rms_norm`.
-- **DFlash 2 drafter (`draft.py`, `--draft-fp4`)**: Requires [Z Lab's DFlash 2 checkpoint](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2/tree/b54ffdd11fa9cfe2af370012e5763d492c904128) (`bash fetch-draft.sh` once). Supports `--guesses` from `1` to `15` (full `block_size=16`) in one target verification pass. Optional `--draft-fp4` quantizes the 5.1 GB BF16 draft linear weights to NVFP4 (`vllm._custom_ops.cutlass_scaled_fp4_mm`) at load time, cutting draft latency from ~27 ms to ~12.5 ms and peak memory from 14.4 GB to 11.2 GB with greedy output matching in this test.
-
-In generation benchmarks without a custom prompt, `--draft` compares every generated token to a native greedy run and checks the first eight against an exact expanded BF16 reference (`FastMatrix.reference_mode`). Run `python3 test_repack.py` for CPU packing tests covering both legacy 2-bit and SM110a MMA tile layouts.
-
-## SM110a Tensor Core results on 2026-12-23
-
-On Jetson Thor with two other models resident, using the 64-token prime-list prompt, low reasoning, greedy decoding, one warmup, and one timed 64-token output. The benchmark checks all 64 tokens against native greedy and the first eight against expanded BF16. Load and repack took 7.01 seconds in the prefill sweep and 97.03 seconds in the decode rerun. Throughput excludes startup.
-
-### DFlash 2 with NVFP4 drafter (`--draft --draft-fp4 --sweep --tokens 64`, 11.24 GB peak)
-
-| Guesses | Accepted / proposed | Target steps | Draft ms | Verify ms | Decode tok/s | Including prefill tok/s |
-|---|---:|---:|---:|---:|---:|---:|
-| None (`0`) | — | 63 | — | 53.6 | 18.66 | 15.42 |
-| 3 | 46 / 51 (90.2%) | 17 | 12.24 | 55.17 | **54.86** | 33.02 |
-| 5 | 49 / 66 (74.2%) | 14 | 12.50 | 55.42 | **66.11** | 36.72 |
-| 7 | 53 / 70 (75.7%) | 10 | 12.59 | 56.31 | **91.25** | 43.25 |
-| 11 | 54 / 95 (56.8%) | 9 | 12.86 | 66.77 | **87.73** | 42.43 |
-| 15 | 56 / 105 (53.3%) | 7 | 13.22 | 69.73 | **108.32** | 46.66 |
-
-### DFlash 2 with BF16 drafter (`--draft --sweep --tokens 64`, 14.39 GB peak)
-
-| Guesses | Accepted / proposed | Target steps | Draft ms | Verify ms | Decode tok/s | Including prefill tok/s |
-|---|---:|---:|---:|---:|---:|---:|
-| None (`0`) | — | 63 | — | 53.9 | 18.54 | 14.57 |
-| 3 | 46 / 51 (90.2%) | 17 | 27.21 | 56.64 | 44.04 | 28.81 |
-| 5 | 49 / 66 (74.2%) | 14 | 27.24 | 56.73 | 53.39 | 32.48 |
-| 7 | 52 / 77 (67.5%) | 11 | 27.41 | 57.69 | 67.05 | 36.99 |
-| 11 | 55 / 84 (65.5%) | 8 | 27.62 | 68.33 | 81.77 | 40.99 |
-| 15 | 55 / 120 (45.8%) | 8 | 27.64 | 71.49 | 79.20 | 40.40 |
-
-### Non-repetitive technical prose check (`--tokens 128`, 83-token prompt, `guesses=7`)
-
-Prompt: *"Explain how Blackwell Tensor Cores accelerate low-bit matrix multiplication in large language models, covering memory bandwidth, register decoding, and speculative verification."* Both runs generated the exact same 128 tokens.
-
-| Draft precision | Accepted / proposed | Target steps | Draft ms | Verify ms | Decode tok/s | Total tok/s | Peak GB |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| NVFP4 (`--draft-fp4`) | 92 / 245 (37.6%, 3.63 tok/step) | 35 | 15.43 | 57.71 | **49.02** | 35.50 | 10.81 |
-| BF16 (`--draft`) | 88 / 273 (32.2%, 3.26 tok/step) | 39 | 32.35 | 58.57 | 35.48 | 25.08 | 14.41 |
-
-### Standalone native batch throughput (`--native-batch --batches 4 8 16 --tokens 16 --repeat 1`)
-
-The paired two-row reference check passed. Each row has 64 input tokens. Aggregate prefill equals the total input tokens across all rows divided by time to first token. These rates combine concurrent requests.
-
-| Batch | First token (ms) | Aggregate prefill tok/s | Decode tok/s | Total tok/s | Peak GB |
+| Prompt tokens | Previous BF16 expand tok/s | **New SM110a fused + NVFP4 tok/s** | Speedup | First token (ms) | Peak GB |
 |---:|---:|---:|---:|---:|---:|
-| 4 | 851.5 | 300.65 | **74.94** | 38.74 | 8.861 |
-| 8 | 981.5 | 521.65 | **146.87** | 71.17 | 8.917 |
-| 16 | 1506.5 | 679.72 | **234.74** | 101.23 | 9.027 |
+| 64 | 81.1 | **269.6** | **3.32×** | 237.4 | 10.50 |
+| 256 | 300.6 | **1,120.3** | **3.73×** | 228.5 | 10.64 |
+| 512 | 523.2 | **1,744.1** | **3.33×** | 293.6 | 10.72 |
+| 1,024 | 683.2 | **1,937.4** | **2.84×** | 528.6 | 10.87 |
+| 2,048 | 953.3 *(2,047)* | **1,913.9** | **2.01×** | 1,070.1 | 11.22 |
+| 4,096 | *(2K cap)* | **1,872.0** | — | 2,188.1 | 11.30 |
+| 8,192 | *(2K cap)* | **1,823.2** | — | 4,493.2 | 11.30 |
+| 16,384 | *(2K cap)* | **1,755.6** | — | 9,332.5 | 11.41 |
+| 32,768 | *(2K cap)* | **1,645.0** | — | 19,919.6 | 11.70 |
+| 65,536 | *(2K cap)* | **1,467.5** | — | 44,659.0 | 12.15 |
+| 131,071 | *(2K cap)* | **1,204.5** | — | 108,819.8 | 13.06 |
+
+## Long-context retrieval
+
+Puli returned the code hidden near the midpoint in all four synthetic prompts. Repeated text tokenizes differently when joined, so the actual prompt counts are below the requested targets. These tests used seven guesses per step.
+
+| Target context | Actual prompt | Needle retrieved | Prefill tok/s | DFlash 2 decode tok/s | Draft / Verify ms | Peak GB |
+|---:|---:|:---:|---:|---:|---:|---:|
+| 4K | 3,957 | **PASS** | 1,853.8 | **58.87** | 15.1 / 64.2 | 11.40 |
+| 16K | 15,861 | **PASS** | 1,466.9 *(1,755.6 idle)* | 24.59 *(contended)* | 32.2 / 139.4 | 11.48 |
+| 64K | 63,477 | **PASS** | 1,117.8 *(1,467.5 idle)* | **34.28** | 14.8 / 109.4 | 12.26 |
+| 128K | 125,942 | **PASS** | **1,210.6** | **23.00** | 13.3 / 143.2 | 13.00 |
+
+## Single-stream decode
+
+The prompt “List the first 50 prime numbers.” produces 64 input tokens with the chat template. Each run generated 64 tokens. At 15 guesses the time to first token fell from 788.42 ms to 235.0 ms. The separate prefill sweep measured 237.4 ms at the same length.
+
+| Guesses | Accepted / proposed | TTFT (ms) | Decode tok/s | **End-to-end tok/s (incl. prefill)** |
+|---|---:|---:|---:|---:|
+| None (`0`) | — | 234.6 | 18.95 | 17.98 |
+| 3 | 45 / 54 | 234.8 | 52.02 | 44.26 |
+| 5 | 49 / 66 | 234.9 | 66.63 | 54.22 |
+| 7 | 52 / 70 | 234.6 | 84.94 | 65.55 |
+| 11 | 55 / 84 | 234.9 | 99.21 | 73.57 |
+| 15 | 56 / 105 | 235.0 | **108.78** | **78.60** |
+
+All 64 tokens matched native greedy output in this sweep. The expanded BF16 reference check covers the first eight tokens. This short-prompt check does not establish BF16 parity for quantized long prompts.
+
+## How the kernels work
+
+- **Short inputs and decode.** For up to 128 rows the SM110a kernels unpack 2-bit ternary weights in registers and use BF16 Tensor Core operations. The output head uses packed 4-bit weights.
+- **Long prefill.** The runner fuses the 512-point Walsh–Hadamard transform with NVFP4 conversion for eligible ternary projections. Vectorized RMSNorm and chunked prefill reduce memory traffic. Compare `--prefill-prec fp4` (default) with `fp8` or `bf16`. The default chunk size is 2,048 tokens.
+- **Hybrid cache.** 39 layers use a sliding window of 2,048 tokens. The other 13 attend to the full context. The DFlash 2 draft model uses a rolling cache with 4,096 slots.
+- **Speculative decoding.** [Z Lab’s DFlash 2 checkpoint](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2/tree/b54ffdd11fa9cfe2af370012e5763d492c904128) proposes up to 15 tokens. Puli verifies them in one pass and keeps the matching prefix. Use `--draft` for BF16 draft weights or add `--draft-fp4` for NVFP4.
+
+Run `python3 test_repack.py` and `python3 -m unittest test_protocol` for CPU checks.
 
 ## Credits
 

@@ -37,13 +37,16 @@ def run(model, head, ids, count, mode):
 
         def step(x):
             return head(stream._step(x)).argmax(-1)
+        out = [step(ids)]
     else:
-        step = Batch(model, head, batch, limit).step
-    out = [step(ids)]
+        b_obj = Batch(model, head, batch, limit)
+        step = b_obj.step
+        out = [b_obj.prefill(ids)]
     first = sync_time()
     for _ in range(count - 1):
         out.append(step(out[-1]))
     done = sync_time()
+    prefill_s = first - start
     print(
         json.dumps(
             {
@@ -51,8 +54,8 @@ def run(model, head, ids, count, mode):
                 "batch": batch,
                 "prompt": length,
                 "output": count,
-                "prefill_tps": round(batch * length / (first - start), 2),
-                "ttft_ms": round(1000 * (first - start), 2),
+                "ttft_ms": round(1000 * prefill_s, 2),
+                "prefill_tps": round(batch * length / prefill_s, 1),
                 "decode_tps": round(batch * (count - 1) / (done - first), 2),
                 "total_tps": round(batch * count / (done - start), 2),
                 "peak_GB": round(torch.cuda.max_memory_allocated() / 1e9, 3),
@@ -73,6 +76,7 @@ def main():
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--two-bit", action="store_true")
     layout.add_argument("--native-batch", action="store_true")
+    parser.add_argument("--prefill-prec", choices=["fp4", "fp8", "bf16"], default="fp4")
     parser.add_argument("--prompt", action="append")
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 4, 8, 16])
@@ -95,12 +99,12 @@ def main():
     batches = [len(rows)] if args.prompt else args.batches
     if not (
         2 <= args.tokens
-        and len(rows[0]) + args.tokens <= 2048
+        and len(rows[0]) + args.tokens <= 131072
         and min(batches) >= 1
         and max(batches) <= 16
         and args.repeat >= 1
     ):
-        parser.error("require 2+ tokens, total length <=2048, batch 1..16, repeat >=1")
+        parser.error("require 2+ tokens, total length <=131072, batch 1..16, repeat >=1")
     ids = torch.tensor(rows, device="cuda")
     print("Loading packed weights", flush=True)
     engine = "native" if args.native_batch else "grouped"
@@ -108,6 +112,7 @@ def main():
     if args.native_batch:
         import native
 
+        native.FastMatrix.prefill_prec = args.prefill_prec
         native.build()
         install_mma_loader(chat, unpack)
         model, head = chat.load()

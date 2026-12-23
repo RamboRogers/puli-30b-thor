@@ -5,7 +5,7 @@ mkdir -p "$dest"
 cd "$dest"
 if [[ ${1:-} != verify ]]; then
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$dest:/draft" \
-    --entrypoint python3 vllm/vllm-openai:qwen4-arm64-cu132 -c '
+    --entrypoint python3 vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67 -c '
 from huggingface_hub import snapshot_download
 snapshot_download("z-lab/Muse-Glimmer-30B-DFlash2",
     revision="b54ffdd11fa9cfe2af370012e5763d492c904128",
