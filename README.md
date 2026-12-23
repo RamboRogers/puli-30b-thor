@@ -39,6 +39,18 @@ The fetch scripts download model files and upstream Python code to `~/thor-hf-ca
 
 Tested image tag `vllm/vllm-openai:qwen4-arm64-cu132` • digest `sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67`.
 
+## How prefill scales with prompt length
+
+A separate single-stream run repeated and truncated the tokenized prime prompt to each exact length. DFlash 2 was loaded with NVFP4 and target hidden-state capture enabled. Each trial built a fresh KV cache and stopped at the first prediction. The longest input leaves one slot in the 2,048-token window. Each row shows the median of three trials after one warmup. [Raw measurements](benchmarks/prefill.jsonl)
+
+| Input tokens | Effective prefill tok/s | First token (ms) |
+|---:|---:|---:|
+| 64 | 81.10 | 789.14 |
+| 256 | 300.60 | 851.64 |
+| 512 | 523.15 | 978.68 |
+| 1,024 | 683.18 | 1,498.87 |
+| 2,047 | 953.28 | 2,147.32 |
+
 ## Single-stream rerun • December 23, 2026
 
 “List the first 50 prime numbers.” With low reasoning and the chat template, that gives 64 input tokens. Each mode generated 64 tokens per run after one warmup. The table reports medians of three runs per mode. [Timed samples](benchmarks/prime.jsonl)
@@ -69,7 +81,7 @@ In generation benchmarks without a custom prompt, `--draft` compares every gener
 
 ## SM110a Tensor Core results on 2026-12-23
 
-On Jetson Thor with two other models resident, using the 64-token prime-list prompt, low reasoning, greedy decoding, one warmup, and one timed 64-token output. The benchmark checks all 64 tokens against native greedy and the first eight against expanded BF16. Target load and MMA repacking took 7–10 seconds in the original sweep and 97 seconds in the three-trial rerun. Both timings are excluded from throughput.
+On Jetson Thor with two other models resident, using the 64-token prime-list prompt, low reasoning, greedy decoding, one warmup, and one timed 64-token output. The benchmark checks all 64 tokens against native greedy and the first eight against expanded BF16. Load and repack took 7.01 seconds in the prefill sweep and 97.03 seconds in the decode rerun. Throughput excludes startup.
 
 ### DFlash 2 with NVFP4 drafter (`--draft --draft-fp4 --sweep --tokens 64`, 11.24 GB peak)
 
